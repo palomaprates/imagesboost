@@ -7,7 +7,8 @@ import {
   GoogleGenAI,
 } from "@google/genai";
 
-export const OPENAI_API_KEY = Deno.env.get("OPENAI_API_KEY");
+import { enhanceImage, ImageProviderError } from "./cloudflare.ts";
+import { assertFoodPhoto } from "./foodValidation.ts";
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -16,11 +17,17 @@ Deno.serve(async (req) => {
   try {
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) {
-      throw new Error("Não autenticado");
+      return new Response(
+        JSON.stringify({ error: "Sessão ausente. Inicie sessão novamente." }),
+        {
+          status: 401,
+          headers: { "Content-Type": "application/json", ...corsHeaders },
+        },
+      );
     }
     const supabase = createClient(
-      Deno.env.get("PROJECT_URL") ?? "",
-      Deno.env.get("ANON_KEY") ?? "",
+      Deno.env.get("SUPABASE_URL") ?? Deno.env.get("PROJECT_URL") ?? "",
+      Deno.env.get("SUPABASE_ANON_KEY") ?? Deno.env.get("ANON_KEY") ?? "",
       {
         global: {
           headers: { Authorization: authHeader },
@@ -30,16 +37,90 @@ Deno.serve(async (req) => {
 
     const { data: { user }, error: userError } = await supabase.auth.getUser();
     if (userError || !user) {
-      throw new Error("Não autenticado");
+      return new Response(
+        JSON.stringify({
+          error: "Sessão inválida ou expirada. Inicie sessão novamente.",
+        }),
+        {
+          status: 401,
+          headers: { "Content-Type": "application/json", ...corsHeaders },
+        },
+      );
     }
-    await supabase.from("users").insert([{ id: user?.id, email: user?.email }]);
+    const { error: profileError } = await supabase.from("users").upsert(
+      { id: user.id, email: user.email },
+      { onConflict: "id", ignoreDuplicates: true },
+    );
+    if (profileError) {
+      console.error("Erro ao criar perfil:", profileError);
+      throw new Error("Não foi possível preparar o perfil do utilizador.");
+    }
 
-    const { file } = await req.json();
-    if (!file) {
-      return new Response("Arquivo não enviado", {
-        status: 400,
-        headers: corsHeaders,
+    const { file, referenceFile } = await req.json();
+    if (typeof file !== "string" || typeof referenceFile !== "string") {
+      console.warn("Image request rejected", {
+        code: "MISSING_IMAGE_INPUT",
+        hasFile: typeof file === "string",
+        hasReferenceFile: typeof referenceFile === "string",
       });
+      return new Response(
+        JSON.stringify({
+          code: "MISSING_IMAGE_INPUT",
+          error:
+            "Envie a fotografia e a referência preparada. Atualize a página e tente novamente.",
+        }),
+        {
+          status: 400,
+          headers: { "Content-Type": "application/json", ...corsHeaders },
+        },
+      );
+    }
+
+    const accountId = Deno.env.get("CLOUDFLARE_ACCOUNT_ID")?.trim();
+    const apiToken = Deno.env.get("CLOUDFLARE_API_TOKEN")?.trim();
+    if (!accountId || !apiToken) {
+      throw new Error(
+        "Configure CLOUDFLARE_ACCOUNT_ID e CLOUDFLARE_API_TOKEN nos secrets do Supabase.",
+      );
+    }
+    if (!/^[a-f0-9]{32}$/i.test(accountId)) {
+      throw new Error(
+        "CLOUDFLARE_ACCOUNT_ID inválido: utilize o Account ID de 32 caracteres da sua conta.",
+      );
+    }
+    if (
+      !referenceFile.startsWith("data:image/png;base64,") ||
+      referenceFile.length > 2_000_000
+    ) {
+      throw new ImageProviderError(
+        "Referência inválida. Atualize a página e volte a enviar a fotografia.",
+        400,
+      );
+    }
+    let referenceBytes: Uint8Array<ArrayBuffer>;
+    try {
+      referenceBytes = base64ToBytes(referenceFile.split(",")[1]);
+    } catch {
+      throw new ImageProviderError("A referência contém dados inválidos.", 400);
+    }
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (
+      referenceBytes.length < 24 ||
+      !signature.every((value, index) => referenceBytes[index] === value)
+    ) {
+      throw new ImageProviderError(
+        "A referência deve ser uma imagem PNG.",
+        400,
+      );
+    }
+    const dimensions = new DataView(referenceBytes.buffer);
+    const width = dimensions.getUint32(16);
+    const height = dimensions.getUint32(20);
+    if (!width || !height || width >= 512 || height >= 512) {
+      throw new ImageProviderError(
+        "A referência deve ter menos de 512 × 512 pixels. Atualize a página e tente novamente.",
+        400,
+      );
     }
 
     const base64Data = file.includes(",") ? file.split(",")[1] : file;
@@ -50,17 +131,25 @@ Deno.serve(async (req) => {
     }
 
     const fileBytes = base64ToBytes(cleanBase64);
+    // Validate the actual original, not a separately supplied reference, before
+    // uploading anything or invoking the image generation model.
+    await assertFoodPhoto(fileBytes, accountId, apiToken);
     const mimeMatch = file.match(/data:(.*?);base64,/);
     const fileExtension = mimeMatch ? mimeMatch[1].split("/")[1] : "png";
     const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
     const originalPath =
       `${user.id}/image-generator/${Date.now()}.${fileExtension}`;
-    const blob = new Blob([base64ToBytes(cleanBase64)], { type: "image/png" });
+    const blob = new Blob([fileBytes], { type: mimeType });
 
-    await supabase.storage.from("images").upload(originalPath, fileBytes, {
-      contentType: mimeType,
-      upsert: true,
-    });
+    const { error: originalUploadError } = await supabase.storage.from("images")
+      .upload(originalPath, fileBytes, {
+        contentType: mimeType,
+        upsert: true,
+      });
+
+    if (originalUploadError) {
+      throw new Error("Não foi possível guardar a fotografia original.");
+    }
 
     const { data: originalUrlData } = supabase.storage.from("images")
       .getPublicUrl(originalPath);
@@ -69,78 +158,53 @@ Deno.serve(async (req) => {
 
     const apiKey = Deno.env.get("GEMINI_API_KEY");
 
-    if (!apiKey) {
-      throw new Error("GEMINI_API_KEY não configurada");
+    let imageDescription = "Fotografia de comida melhorada";
+    if (apiKey) {
+      try {
+        const ai = new GoogleGenAI({ apiKey });
+        const image = await ai.files.upload({
+          file: blob,
+        });
+        if (!image.uri || !image.mimeType) {
+          throw new Error(
+            "Failed to upload image to Google AI: missing uri or mimeType",
+          );
+        }
+        const response = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: [
+            createUserContent([
+              "Create only one short title description about this food photograph in portuguese",
+              createPartFromUri(image.uri, image.mimeType),
+            ]),
+          ],
+        });
+        imageDescription = response.text?.trim() || imageDescription;
+      } catch {
+        console.warn(
+          "Não foi possível criar o título com Gemini; foi utilizado o título padrão.",
+        );
+      }
     }
 
-    const ai = new GoogleGenAI({ apiKey });
-    const image = await ai.files.upload({
-      file: blob,
-    });
-    if (!image.uri || !image.mimeType) {
-      throw new Error(
-        "Failed to upload image to Google AI: missing uri or mimeType",
-      );
-    }
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: [
-        createUserContent([
-          "Create only one short title description about this food photograph in portuguese",
-          createPartFromUri(image.uri, image.mimeType),
-        ]),
-      ],
-    });
-    const imageDescription = response.text;
-
-    const prompt =
-      "Enhance this food photo while keeping all original elements, shapes, and positions. Improve sharpness, resolution, and lighting to make the dish look vivid, natural, and appetizing. Boost contrast and color vibrancy, remove cutlery, food imperfections, and distractions, without adding anything new. The final image should look realistic, high-quality, and professionally styled.";
-    const form = new FormData();
-    form.append("model", "gpt-image-1");
-    form.append("prompt", prompt);
-    form.append("size", "1024x1024");
-    form.append("image", blob, "image.png");
-    form.append("n", "1");
-
-    const openaiRes = await fetch("https://api.openai.com/v1/images/edits", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${OPENAI_API_KEY}`,
-      },
-      body: form,
-    });
-    if (!openaiRes.ok) {
-      const errText = await openaiRes.text();
-      console.error("OpenAI erro:", errText);
-      return new Response(`OpenAI erro: ${openaiRes.status}`, {
-        status: 502,
-        headers: corsHeaders,
-      });
-    }
-
-    const openAiJson = await openaiRes.json() as {
-      data: { b64_json: string }[];
-    };
-    if (!openAiJson?.data?.length) {
-      return new Response("Resposta sem imagem da OpenAI", {
-        status: 502,
-        headers: corsHeaders,
-      });
-    }
-
-    const b64 = openAiJson.data[0].b64_json;
-    const outputBytes = base64ToBytes(b64);
-    const filePath = `${user.id}/generated/${Date.now()}.png`;
+    const generatedImage = await enhanceImage(
+      new Blob([referenceBytes], { type: "image/png" }),
+      accountId,
+      apiToken,
+    );
+    const filePath =
+      `${user.id}/generated/${Date.now()}.${generatedImage.extension}`;
 
     const { error: uploadError } = await supabase.storage
       .from("images")
-      .upload(filePath, outputBytes, {
-        contentType: "image/png",
+      .upload(filePath, generatedImage.bytes, {
+        contentType: generatedImage.contentType,
         upsert: true,
       });
 
     if (uploadError) {
       console.error("Erro ao enviar imagem:", uploadError);
+      throw new Error("Não foi possível guardar a imagem gerada.");
     }
 
     const { data: fileUrlData } = supabase.storage
@@ -185,7 +249,7 @@ Deno.serve(async (req) => {
     return new Response(
       JSON.stringify({ error: e instanceof Error ? e.message : String(e) }),
       {
-        status: 500,
+        status: e instanceof ImageProviderError ? e.status : 500,
         headers: { "Content-Type": "application/json", ...corsHeaders },
       },
     );

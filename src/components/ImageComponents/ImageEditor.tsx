@@ -1,11 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { FunctionsHttpError } from "@supabase/supabase-js";
 import { supabase } from "../../services/supabaseClient";
 import { useQueryClient } from "@tanstack/react-query";
 import { HISTORY_KEY } from "../utils/fetchHistory";
 import toBase64 from "../utils/toBase64";
+import prepareReferenceImage from "../utils/prepareReferenceImage";
 import { LuImagePlus } from "react-icons/lu";
 import FileDetails from "../HistorySidebar/FileDetails";
 import { useNavigate } from "@tanstack/react-router";
+import LoadingPage from "../Loading";
 
 export type Generation = {
   id: string;
@@ -21,16 +24,21 @@ export default function ImageEditor() {
   const [image, setImage] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
+  useEffect(() => {
+    return () => {
+      if (preview) URL.revokeObjectURL(preview);
+    };
+  }, [preview]);
+
   const handleFile = (file: File) => {
-    console.log("handleFile:", file.name, file.type, file.size);
+    if (loading) return;
+    setUploadError(null);
     if (!file.type || !file.type.startsWith("image/")) {
-      console.warn(
-        "Ficheiro não é uma imagem (ou MIME desconhecido):",
-        file.type
-      );
+      setUploadError("Selecione um ficheiro de imagem com uma foto de comida.");
       return;
     }
     setImage(file);
@@ -38,45 +46,72 @@ export default function ImageEditor() {
   };
 
   const handleRemove = () => {
+    setUploadError(null);
     setImage(null);
     setPreview(null);
   };
 
   const handleUpload = async function uploadImage() {
+    if (loading) return;
     if (!image) {
-      alert("selecione uma imagem");
+      setUploadError("Selecione uma foto de comida.");
       return;
     }
     setLoading(true);
+    setUploadError(null);
     try {
-      navigate({ to: "/app/loadingRoute" });
-      const imageb64 = await toBase64(image);
-
       const { data: userData, error: userError } =
         await supabase.auth.getUser();
       if (userError || !userData.user) {
-        throw new Error("Você precisa estar logado");
+        throw new Error("Sessão inválida ou expirada. Inicie sessão novamente.");
       }
+      const { data: sessionData, error: sessionError } =
+        await supabase.auth.getSession();
+      if (sessionError || !sessionData.session?.access_token) {
+        throw new Error("Sessão ausente. Inicie sessão novamente.");
+      }
+
+      const imageb64 = await toBase64(image);
+      const referenceFile = await prepareReferenceImage(image);
 
       const { data, error } = await supabase.functions.invoke<Generation>(
         "image-generator",
         {
+          headers: {
+            Authorization: `Bearer ${sessionData.session.access_token}`,
+          },
           body: {
             file: imageb64,
+            referenceFile,
           },
         }
       );
       if (error) {
-        throw new Error("Erro na requisição");
+        if (error instanceof FunctionsHttpError) {
+          const responseText = await error.context.text();
+          let message = responseText;
+          try {
+            const body = JSON.parse(responseText);
+            message = typeof body.error === "string" ? body.error : body.message;
+          } catch {
+            // A função também pode responder com texto simples.
+          }
+          throw new Error(message || `Erro ao gerar imagem (${error.context.status}).`);
+        }
+        throw error;
       }
       if (!data?.id) throw new Error("Missing ID from generated image");
       await queryClient.refetchQueries({ queryKey: [HISTORY_KEY] });
       navigate({ to: "/app/history/$id", params: { id: data.id } });
     } catch (e) {
-      alert("error");
+      console.error("Erro ao gerar imagem:", e);
+      setUploadError(e instanceof Error ? e.message : "Não foi possível gerar a imagem.");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
+
+  if (loading) return <LoadingPage />;
 
   return (
     <div className="w-full flex gap-4 flex-col justify-center items-center">
@@ -117,7 +152,7 @@ export default function ImageEditor() {
         >
           <LuImagePlus />
           <span className="flex justify-center text-sm md:text-md hover:md:text-lg hover:text-md">
-            Selecione sua imagem
+            Selecione uma foto de comida
           </span>
         </label>
         <p className="text-orange-600 mt-4 font-montserrat select-none text-sm md:text-md">
@@ -131,6 +166,11 @@ export default function ImageEditor() {
           fileSize={image?.size ?? 0}
           onRemove={handleRemove}
         />
+      )}
+      {uploadError && (
+        <p role="alert" className="w-full rounded-xl border border-orange-300 bg-orange-50 px-4 py-3 text-sm text-orange-800 font-montserrat">
+          {uploadError}
+        </p>
       )}
       <button
         onClick={handleUpload}

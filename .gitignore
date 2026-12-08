@@ -29,6 +29,8 @@ dist-ssr
 .env.development.local
 .env.production.local
 .env.test.local
+supabase/.env
+supabase/functions/.env
 
 
 *.db
